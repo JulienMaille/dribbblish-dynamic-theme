@@ -261,7 +261,12 @@ function legacy() {
 /* ----------------------------------------------------------------------------------------- */
 
 function isLight(hex) {
-    var [r, g, b] = hexToRgb(hex).map(Number);
+    /* Allocation-free: parse once, no array/map round-trip (called on every
+     * track change, toggle and palette pick). */
+    const n = parseInt(hex.replace("#", ""), 16);
+    const r = (n >> 16) & 255,
+        g = (n >> 8) & 255,
+        b = n & 255;
     const brightness = (r * 299 + g * 587 + b * 114) / 1000;
     return brightness > 128;
 }
@@ -342,7 +347,8 @@ function hslToRgb([h, s, l]) {
 }
 
 function setLightness(hex, lightness) {
-    hsl = rgbToHsl(hexToRgb(hex));
+    /* `hsl` used to be an implicit global (sloppy-mode leak) — keep it local. */
+    const hsl = rgbToHsl(hexToRgb(hex));
     hsl[2] = lightness;
     return rgbToHex(hslToRgb(hsl));
 }
@@ -505,7 +511,14 @@ function flushThemeVars() {
     if ((!batch || batch.size === 0) && !gate) return;
     if (!document.documentElement) return;
     const rootStyle = document.documentElement.style;
-    if (batch) for (const [k, v] of batch) rootStyle.setProperty(k, v);
+    /* Write-dedupe: reading the inline value never forces layout, so
+     * skipping unchanged vars keeps the style engine from re-resolving
+     * every consumer of --spice-* for nothing. */
+    if (batch)
+        for (const [k, v] of batch) {
+            if (rootStyle.getPropertyValue(k) === v) continue;
+            rootStyle.setProperty(k, v);
+        }
     if (gate) {
         // --is_light drives the existing opacity calc()s in user.css;
         // data-theme is the new cheap gate for light-only rules.
@@ -531,6 +544,8 @@ function queueThemeVar(name, value) {
     _flushTimer = setTimeout(flushThemeVars, 50);
 }
 
+let _appliedColorHex = null;
+let _appliedLightBg = null;
 let textColor = "#1db954";
 let textColorBg = getComputedStyle(document.documentElement).getPropertyValue("--spice-main");
 
@@ -702,6 +717,9 @@ function updateColors(textColHex) {
     if (textColHex == undefined) return;
 
     let isLightBg = isLight(textColorBg);
+    if (textColHex === _appliedColorHex && isLightBg === _appliedLightBg) return;
+    _appliedColorHex = textColHex;
+    _appliedLightBg = isLightBg;
     if (isLightBg)
         textColHex = lightenDarkenColor(textColHex, -15); // vibrant color is always too bright for white bg mode
     else textColHex = setLightness(textColHex, 0.45);
@@ -886,33 +904,62 @@ songchange();
         setTimeout(Startup, 300);
         return;
     }
-    // Check latest release
-    fetch("https://api.github.com/repos/JulienMaille/dribbblish-dynamic-theme/releases/latest")
-        .then((response) => {
-            return response.json();
-        })
-        .then((data) => {
-            if (data.tag_name > current) {
-                const button = document.querySelector("#main-topBar-moon-button");
-                if (button) {
-                    button.classList.remove("main-topBar-buddyFeed");
-                    button.classList.add("main-actionButtons-button", "main-noConnection-isNotice");
-                    let updateLink = document.createElement("a");
-                    updateLink.setAttribute("href", "https://github.com/JulienMaille/dribbblish-dynamic-theme/releases/latest");
-                    updateLink.innerHTML = `v${data.tag_name} available`;
-                    button.append(updateLink);
-                    try {
-                        (moonTippy || button._tippy)?.setProps({
-                            allowHTML: true,
-                            content: `Changes: ${data.name}`
-                        });
-                    } catch (e) {}
-                }
-            }
-        })
-        .catch((err) => {
-            // Do something for an error here
-        });
+    // Check latest release (cached 12h; numeric version compare)
+    const UPDATE_CHECK_TTL_MS = 12 * 60 * 60 * 1000;
+    const UPDATE_CHECK_KEY = "dribbblish-dynamic:release-check";
+    function isNewerVersion(candidate, base) {
+        const a = String(candidate || "")
+            .replace(/^v/i, "")
+            .split(".")
+            .map((n) => parseInt(n, 10) || 0);
+        const b = String(base || "")
+            .replace(/^v/i, "")
+            .split(".")
+            .map((n) => parseInt(n, 10) || 0);
+        for (let i = 0; i < Math.max(a.length, b.length); i++) {
+            const d = (a[i] || 0) - (b[i] || 0);
+            if (d !== 0) return d > 0;
+        }
+        return false;
+    }
+    function applyReleaseBadge(tag, name) {
+        if (!isNewerVersion(tag, current)) return;
+        const button = document.querySelector("#main-topBar-moon-button");
+        if (!button) return;
+        button.classList.remove("main-topBar-buddyFeed");
+        button.classList.add("main-actionButtons-button", "main-noConnection-isNotice");
+        let updateLink = document.createElement("a");
+        updateLink.setAttribute("href", "https://github.com/JulienMaille/dribbblish-dynamic-theme/releases/latest");
+        updateLink.innerHTML = `v${tag} available`;
+        button.append(updateLink);
+        try {
+            (moonTippy || button._tippy)?.setProps({
+                allowHTML: true,
+                content: `Changes: ${name || ""}`
+            });
+        } catch (e) {}
+    }
+    function checkLatestRelease() {
+        let cached = null;
+        try {
+            cached = JSON.parse(localStorage.getItem(UPDATE_CHECK_KEY) || "null");
+        } catch (e) {}
+        if (cached && typeof cached.at === "number" && Date.now() - cached.at < UPDATE_CHECK_TTL_MS) {
+            applyReleaseBadge(cached.tag, cached.name);
+            return;
+        }
+        fetch("https://api.github.com/repos/JulienMaille/dribbblish-dynamic-theme/releases/latest")
+            .then((response) => response.json())
+            .then((data) => {
+                if (!data || !data.tag_name) return;
+                try {
+                    localStorage.setItem(UPDATE_CHECK_KEY, JSON.stringify({ tag: data.tag_name, name: data.name || "", at: Date.now() }));
+                } catch (e) {}
+                applyReleaseBadge(data.tag_name, data.name);
+            })
+            .catch(() => {});
+    }
+    checkLatestRelease();
     Spicetify.showNotification("Applied system " + (systemDark ? "dark" : "light") + " theme.");
 })();
 
