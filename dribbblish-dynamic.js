@@ -899,6 +899,22 @@ async function pickCoverColor(httpCoverUrl, trackUri, albumUri) {
 Spicetify.Player.addEventListener("songchange", songchange);
 songchange();
 
+function isNewerVersion(candidate, base) {
+    const a = String(candidate || "")
+        .replace(/^v/i, "")
+        .split(".")
+        .map((n) => parseInt(n, 10) || 0);
+    const b = String(base || "")
+        .replace(/^v/i, "")
+        .split(".")
+        .map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+        const d = (a[i] || 0) - (b[i] || 0);
+        if (d !== 0) return d > 0;
+    }
+    return false;
+}
+
 (function Startup() {
     if (!Spicetify.showNotification) {
         setTimeout(Startup, 300);
@@ -907,21 +923,6 @@ songchange();
     // Check latest release (cached 12h; numeric version compare)
     const UPDATE_CHECK_TTL_MS = 12 * 60 * 60 * 1000;
     const UPDATE_CHECK_KEY = "dribbblish-dynamic:release-check";
-    function isNewerVersion(candidate, base) {
-        const a = String(candidate || "")
-            .replace(/^v/i, "")
-            .split(".")
-            .map((n) => parseInt(n, 10) || 0);
-        const b = String(base || "")
-            .replace(/^v/i, "")
-            .split(".")
-            .map((n) => parseInt(n, 10) || 0);
-        for (let i = 0; i < Math.max(a.length, b.length); i++) {
-            const d = (a[i] || 0) - (b[i] || 0);
-            if (d !== 0) return d > 0;
-        }
-        return false;
-    }
     function applyReleaseBadge(tag, name) {
         if (!isNewerVersion(tag, current)) return;
         const button = document.querySelector("#main-topBar-moon-button");
